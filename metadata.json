@@ -1,0 +1,8 @@
+{
+  "name": "Casa Navaja — Barbería Artesanal",
+  "description": "Barbería de oficio en Madrid especializada en cortes a tijera, degradados de precisión, ritual de barba a navaja y reserva de citas online.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

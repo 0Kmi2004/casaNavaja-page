@@ -1,0 +1,166 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'marquezcamilo1134@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function expectedSlotId(barberId, date, time) {
+      return barberId + '_' + date + '_' + time[0:2] + time[3:5];
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidAppointment(data) {
+      return data.keys().hasAll([
+        'userId', 'clientName', 'clientPhone', 'clientEmail',
+        'serviceId', 'serviceName', 'servicePrice', 'serviceDuration',
+        'barberId', 'barberName', 'date', 'time', 'slotId',
+        'notes', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'userId', 'clientName', 'clientPhone', 'clientEmail',
+        'serviceId', 'serviceName', 'servicePrice', 'serviceDuration',
+        'barberId', 'barberName', 'date', 'time', 'slotId',
+        'notes', 'status', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidId(data.userId) &&
+      data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 80 &&
+      data.clientPhone is string && data.clientPhone.size() >= 6 && data.clientPhone.size() <= 24 && data.clientPhone.matches('^[0-9+\\-() ]+$') &&
+      data.clientEmail is string && data.clientEmail.size() >= 5 && data.clientEmail.size() <= 120 &&
+      isValidId(data.serviceId) && data.serviceId.size() <= 64 &&
+      data.serviceName is string && data.serviceName.size() >= 2 && data.serviceName.size() <= 80 &&
+      data.servicePrice is number && data.servicePrice > 0 && data.servicePrice <= 1000 &&
+      data.serviceDuration is number && data.serviceDuration >= 10 && data.serviceDuration <= 300 &&
+      isValidId(data.barberId) && data.barberId.size() <= 64 &&
+      data.barberName is string && data.barberName.size() >= 2 && data.barberName.size() <= 80 &&
+      data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.time is string && data.time.size() == 5 && data.time.matches('^[0-9]{2}:[0-9]{2}$') &&
+      isValidId(data.slotId) && data.slotId == expectedSlotId(data.barberId, data.date, data.time) &&
+      data.notes is string && data.notes.size() <= 300 &&
+      data.status in ['confirmada', 'completada', 'cancelada'] &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidBookedSlot(data) {
+      return data.keys().hasAll(['barberId', 'date', 'time', 'appointmentId', 'createdAt']) &&
+      data.keys().hasOnly(['barberId', 'date', 'time', 'appointmentId', 'createdAt']) &&
+      isValidId(data.barberId) && data.barberId.size() <= 64 &&
+      data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+      data.time is string && data.time.size() == 5 && data.time.matches('^[0-9]{2}:[0-9]{2}$') &&
+      isValidId(data.appointmentId) &&
+      data.createdAt is timestamp;
+    }
+
+    // 4. Appointments Collection (Contains PII - Strictly Owner or Admin)
+    match /appointments/{appointmentId} {
+      allow get: if isValidId(appointmentId) && isVerifiedUser() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerifiedUser() && (
+        resource.data.userId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(appointmentId) &&
+        isValidAppointment(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'confirmada' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/bookedSlots/$(incoming().slotId)) &&
+        getAfter(/databases/$(database)/documents/bookedSlots/$(incoming().slotId)).data.appointmentId == appointmentId &&
+        getAfter(/databases/$(database)/documents/bookedSlots/$(incoming().slotId)).data.barberId == incoming().barberId &&
+        getAfter(/databases/$(database)/documents/bookedSlots/$(incoming().slotId)).data.date == incoming().date &&
+        getAfter(/databases/$(database)/documents/bookedSlots/$(incoming().slotId)).data.time == incoming().time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(appointmentId) &&
+        isValidAppointment(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          (
+            existing().userId == request.auth.uid &&
+            existing().status == 'confirmada' &&
+            incoming().status == 'cancelada' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            !existsAfter(/databases/$(database)/documents/bookedSlots/$(existing().slotId))
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 5. Booked Slots Collection (Zero PII - Atomic Schedule Locks)
+    match /bookedSlots/{slotId} {
+      allow get: if isValidId(slotId);
+      allow list: if resource.data.date is string;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(slotId) &&
+        isValidBookedSlot(incoming()) &&
+        slotId == expectedSlotId(incoming().barberId, incoming().date, incoming().time) &&
+        incoming().createdAt == request.time &&
+        existsAfter(/databases/$(database)/documents/appointments/$(incoming().appointmentId)) &&
+        (
+          getAfter(/databases/$(database)/documents/appointments/$(incoming().appointmentId)).data.userId == request.auth.uid ||
+          isAdmin()
+        ) &&
+        getAfter(/databases/$(database)/documents/appointments/$(incoming().appointmentId)).data.slotId == slotId;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(slotId) && (
+          isAdmin() ||
+          (
+            get(/databases/$(database)/documents/appointments/$(existing().appointmentId)).data.userId == request.auth.uid &&
+            getAfter(/databases/$(database)/documents/appointments/$(existing().appointmentId)).data.status == 'cancelada'
+          )
+        );
+    }
+
+    // 6. Admins Registry
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isVerifiedUser() && request.auth.uid == adminId;
+      allow list: if false;
+      allow write: if false;
+    }
+  }
+}
