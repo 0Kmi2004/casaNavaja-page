@@ -55,11 +55,10 @@ function BarbershopApp() {
   }, []);
 
   const navigateToHome = useCallback(() => {
-    if (window.location.pathname.endsWith('/admin')) {
-      const basePath = window.location.pathname.replace(/\/admin\/?$/, '/');
-      window.history.replaceState({}, '', basePath);
-    }
-    window.location.hash = '#/';
+    const cleanPath = window.location.pathname.endsWith('/admin')
+      ? window.location.pathname.replace(/\/admin\/?$/, '/')
+      : window.location.pathname;
+    window.history.replaceState({}, '', cleanPath + window.location.search);
     setIsAdminRoute(false);
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
